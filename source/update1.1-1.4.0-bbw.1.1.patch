@@ -1,0 +1,1938 @@
+diff --git a/platformio.ini b/platformio.ini
+index ce908bf..862d0ed 100644
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -25,6 +25,7 @@ build_flags =
+     -DLV_LVGL_H_INCLUDE_SIMPLE
+     -DNO_GLOBAL_UPDATE     ; Required by esp32-flashz
+     -DFZ_NOHTTPCLIENT      ; Disable HTTP client (BLE only)
++    -Isrc/brew_by_weight/third_party/acaia_adapter
+     
+ lib_deps = 
+     lvgl/lvgl@ # ^9.3.0
+@@ -74,3 +75,17 @@ build_flags =
+     -DMOCK_BUILD
+     -DDEBUG_ENABLE_LOADCELL_MOCK=1
+     -DDEBUG_ENABLE_GRINDER_BACKGROUND_INDICATOR=1
++
++; Host-side unit tests for the hardware-independent Brew-by-Weight code
++; (Bookoo driver, Acaia protocol, tare logic). Run: pio test -e native
++[env:native]
++platform = native
++test_framework = unity
++test_build_src = yes
++build_src_filter = -<*> +<brew_by_weight/third_party/acaia_adapter/>
++build_flags =
++    -std=gnu++20
++    -Isrc/brew_by_weight/third_party/acaia_adapter
++    -Wall
++    -Wextra
++    -Wno-maybe-uninitialized   ; GCC 13 false positive on std::optional
+diff --git a/src/bluetooth/ota_handler.cpp b/src/bluetooth/ota_handler.cpp
+index f1915b1..c98d2e8 100644
+--- a/src/bluetooth/ota_handler.cpp
++++ b/src/bluetooth/ota_handler.cpp
+@@ -4,6 +4,7 @@
+ #include "../hardware/touch_driver.h"
+ #include "../hardware/hardware_manager.h"
+ #include "../tasks/task_manager.h"
++#include "../system/firmware_validator.h"
+ #include <Arduino.h>
+ #include <BLEDevice.h>
+ 
+@@ -106,6 +107,14 @@ bool OTAHandler::start_ota(uint32_t size, const String& expected_build_number, b
+         LOG_OTA_DEBUG("start_ota() FAILED - already in progress\n");
+         return false;
+     }
++
++    // ESP-IDF refuses to install an update while the running firmware is still
++    // unconfirmed (rollback pending). Confirm now, or reject before receiving data.
++    if (!firmware_validator.ensure_confirmed("BLE update started")) {
++        LOG_BLE("OTA: Rejected - running firmware could not be confirmed\n");
++        current_status = BLE_OTA_ERROR;
++        return false;
++    }
+     
+     patch_size = size;
+     received_size = 0;
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/LICENSE-MIT b/src/brew_by_weight/third_party/acaia_adapter/LICENSE-MIT
+new file mode 100644
+index 0000000..57a0126
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/LICENSE-MIT
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Jan Roters
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/README.md b/src/brew_by_weight/third_party/acaia_adapter/README.md
+new file mode 100644
+index 0000000..1f01811
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/README.md
+@@ -0,0 +1,20 @@
++# Third-party code: Profitec MOVE 2.0 BLE Adapter (Acaia emulation)
++
++Source: https://github.com/oMtQB4/Profitec-Move-2.0-BLE-Adapter-Acaia, commit `2ee5c02`
++License: MIT (see `LICENSE-MIT`), Copyright (c) 2026 Jan Roters
++
++Taken **unchanged** (hardware-independent protocol and logic code):
++
++| Path | Purpose |
++|---|---|
++| `scale/Driver.*`, `DriverRegistry.hpp`, `AdvertisingData.*`, `Bytes.hpp`, `NameMatch.hpp` | Scale driver framework |
++| `scale/drivers/BookooThemis.*` | Bookoo Themis (Mini/Ultra) protocol |
++| `acaia/AcaiaProtocol.*`, `acaia/DeviceInfo.*` | Acaia Lunar protocol and device information |
++| `bridge/SoftwareTare.hpp`, `TareController.hpp`, `AutoTare.hpp`, `ClientIdentifier.hpp` | Tare and client logic |
++| `common/*` | Packet and address helpers |
++
++Not taken: the adapter's ESP-IDF/esp-nimble-cpp specific parts (BLE client and server, OTA,
++configurator, status LED, update button). The BLE transport is re-implemented for this
++firmware in `src/brew_by_weight/` on the Arduino BLE API (NimBLE underneath).
++
++Host tests: `test/test_brew_by_weight/` (`pio test -e native`).
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/acaia/AcaiaProtocol.cpp b/src/brew_by_weight/third_party/acaia_adapter/acaia/AcaiaProtocol.cpp
+new file mode 100644
+index 0000000..6107422
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/acaia/AcaiaProtocol.cpp
+@@ -0,0 +1,161 @@
++#include "acaia/AcaiaProtocol.hpp"
++
++#include <array>
++#include <cstdlib>
++
++namespace acaia {
++
++namespace {
++
++constexpr uint8_t kTimerStart = 0x00;
++constexpr uint8_t kTimerReset = 0x01;
++constexpr uint8_t kTimerStop = 0x02;
++
++bool isHeaderAt(std::span<const uint8_t> data, std::size_t i)
++{
++    return i + 1 < data.size() && data[i] == kHeader1 && data[i + 1] == kHeader2;
++}
++
++} // namespace
++
++const char* toString(Command command)
++{
++    switch (command) {
++    case Command::Heartbeat:
++        return "heartbeat";
++    case Command::Ident:
++        return "ident";
++    case Command::NotificationRequest:
++        return "notification-request";
++    case Command::GetSettings:
++        return "get-settings";
++    case Command::Tare:
++        return "tare";
++    case Command::TimerStart:
++        return "timer-start";
++    case Command::TimerStop:
++        return "timer-stop";
++    case Command::TimerReset:
++        return "timer-reset";
++    case Command::Unknown:
++        break;
++    }
++    return "unknown";
++}
++
++Frame encode(MessageType type, std::span<const uint8_t> payload)
++{
++    Frame frame{kHeader1, kHeader2, static_cast<uint8_t>(type)};
++    uint8_t cksumEven = 0;
++    uint8_t cksumOdd = 0;
++    for (std::size_t i = 0; i < payload.size(); i++) {
++        frame.push(payload[i]);
++        (i % 2 == 0 ? cksumEven : cksumOdd) += payload[i];
++    }
++    frame.push(cksumEven);
++    frame.push(cksumOdd);
++    return frame;
++}
++
++/*
++ * Same layout as a real Lunar 2021 (aioacaia fixture
++ * efdd0c0c05df060000010007000002f30d): the weight record is followed by a
++ * timer record, 17 bytes in total.
++ */
++Frame encodeWeight(int32_t weightDg, uint32_t timeDs)
++{
++    const auto value = static_cast<uint32_t>(std::abs(weightDg));
++    const std::array<uint8_t, 12> payload{
++        12,
++        static_cast<uint8_t>(EventType::Weight),
++        static_cast<uint8_t>(value),
++        static_cast<uint8_t>(value >> 8),
++        static_cast<uint8_t>(value >> 16),
++        static_cast<uint8_t>(value >> 24),
++        1,                                                // decimals: value / 10^1
++        static_cast<uint8_t>(weightDg < 0 ? 0x02 : 0x00), // flags: bit 1 = negative
++        static_cast<uint8_t>(EventType::Timer),
++        static_cast<uint8_t>(timeDs / 600),     // minutes
++        static_cast<uint8_t>(timeDs / 10 % 60), // seconds
++        static_cast<uint8_t>(timeDs % 10),      // tenths
++    };
++    return encode(MessageType::Event, payload);
++}
++
++Frame encodeTimer(uint32_t timeDs)
++{
++    const std::array<uint8_t, 5> payload{
++        5,
++        static_cast<uint8_t>(EventType::Timer),
++        static_cast<uint8_t>(timeDs / 600),     // minutes
++        static_cast<uint8_t>(timeDs / 10 % 60), // seconds
++        static_cast<uint8_t>(timeDs % 10),      // tenths
++    };
++    return encode(MessageType::Event, payload);
++}
++
++/*
++ * Field positions follow pyacaia's Settings parser: [1] battery (low 7 bits),
++ * [2] unit (2 = grams, 5 = ounces), [4] auto-off / 5 min, [6] beep on. The
++ * remaining bytes are unknown and sent as zero.
++ */
++Frame encodeStatus(uint8_t batteryPct)
++{
++    const std::array<uint8_t, 8> payload{8, static_cast<uint8_t>(batteryPct & 0x7F), 2, 0, 0, 0, 1, 0};
++    return encode(MessageType::Status, payload);
++}
++
++std::vector<ParsedFrame> split(std::span<const uint8_t> data)
++{
++    std::vector<ParsedFrame> frames;
++    std::size_t i = 0;
++    while (i + 2 < data.size()) {
++        if (!isHeaderAt(data, i)) {
++            i++;
++            continue;
++        }
++        const std::size_t start = i + 3;
++        std::size_t end = start;
++        while (end < data.size() && !isHeaderAt(data, end)) {
++            end++;
++        }
++        frames.push_back({data[i + 2], data.subspan(start, end - start)});
++        i = end;
++    }
++    return frames;
++}
++
++Command classify(const ParsedFrame& frame)
++{
++    switch (static_cast<MessageType>(frame.type)) {
++    case MessageType::Heartbeat:
++        return Command::Heartbeat;
++    case MessageType::Ident:
++        return Command::Ident;
++    case MessageType::Event:
++        return Command::NotificationRequest;
++    case MessageType::GetSettings:
++        return Command::GetSettings;
++    case MessageType::Tare:
++        return Command::Tare;
++    case MessageType::Timer:
++        if (frame.payload.size() < 2) {
++            return Command::Unknown;
++        }
++        switch (frame.payload[1]) {
++        case kTimerStart:
++            return Command::TimerStart;
++        case kTimerReset:
++            return Command::TimerReset;
++        case kTimerStop:
++            return Command::TimerStop;
++        default:
++            return Command::Unknown;
++        }
++    case MessageType::Status:
++        break;
++    }
++    return Command::Unknown;
++}
++
++} // namespace acaia
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/acaia/AcaiaProtocol.hpp b/src/brew_by_weight/third_party/acaia_adapter/acaia/AcaiaProtocol.hpp
+new file mode 100644
+index 0000000..6bd5d67
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/acaia/AcaiaProtocol.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++
++/*
++ * Acaia scale protocol, scale side (Lunar 2021 / Pyxis GATT layout).
++ *
++ * Mirrored from client implementations: pyacaia (lucapinello/pyacaia) and
++ * AcaiaArduinoBLE (tatemazer/AcaiaArduinoBLE).
++ *
++ * Frame: EF DD <type> <payload...> <cksum_even> <cksum_odd>
++ * The checksums are the low bytes of the sums of the payload bytes at even and
++ * odd indices. Scale->client frames carry their length as payload[0], and the
++ * whole frame is payload[0] + 5 bytes long. Client->scale commands carry no
++ * length byte.
++ */
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++#include "common/Packet.hpp"
++
++namespace acaia {
++
++inline constexpr const char* kServiceUuid = "49535343-fe7d-4ae5-8fa9-9fafd205e455";
++inline constexpr const char* kNotifyUuid = "49535343-1e4d-4bd9-ba61-23c647249616";
++inline constexpr const char* kWriteUuid = "49535343-8841-43f4-a8d4-ecbe34729bb3";
++/** Third characteristic of a real Lunar 2021; purpose unknown, offered for completeness. */
++inline constexpr const char* kAuxUuid = "49535343-4c8a-39b3-2f49-511cff073b7e";
++
++inline constexpr uint8_t kHeader1 = 0xEF;
++inline constexpr uint8_t kHeader2 = 0xDD;
++
++enum class MessageType : uint8_t {
++    Heartbeat = 0x00,
++    Tare = 0x04,
++    GetSettings = 0x06,
++    Status = 0x08,
++    Ident = 0x0B,
++    Event = 0x0C,
++    Timer = 0x0D,
++};
++
++enum class EventType : uint8_t {
++    Weight = 0x05,
++    Timer = 0x07,
++};
++
++/** What a client (the coffee machine) asks the scale to do. */
++enum class Command {
++    Unknown,
++    Heartbeat,
++    Ident,
++    NotificationRequest,
++    GetSettings,
++    Tare,
++    TimerStart,
++    TimerStop,
++    TimerReset,
++};
++
++const char* toString(Command command);
++
++using Frame = Packet<32>;
++
++/** One frame found in a client write. `payload` points into the input buffer. */
++struct ParsedFrame {
++    uint8_t type;
++    std::span<const uint8_t> payload; // includes trailing checksum bytes, if present
++};
++
++Frame encode(MessageType type, std::span<const uint8_t> payload);
++
++/** Weight event, value in 0.1 g, followed by the scale timer in 0.1 s. */
++Frame encodeWeight(int32_t weightDg, uint32_t timeDs = 0);
++
++/** Timer event, value in 0.1 s. */
++Frame encodeTimer(uint32_t timeDs);
++
++/** Status/settings message: battery %, unit grams, beep on. */
++Frame encodeStatus(uint8_t batteryPct);
++
++/**
++ * Splits a client write into frames. Without a length byte, a frame runs until
++ * the next EF DD header or the end of the buffer.
++ */
++std::vector<ParsedFrame> split(std::span<const uint8_t> data);
++
++Command classify(const ParsedFrame& frame);
++
++} // namespace acaia
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/acaia/DeviceInfo.cpp b/src/brew_by_weight/third_party/acaia_adapter/acaia/DeviceInfo.cpp
+new file mode 100644
+index 0000000..e37bae7
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/acaia/DeviceInfo.cpp
+@@ -0,0 +1,10 @@
++#include "acaia/DeviceInfo.hpp"
++
++namespace acaia {
++
++SystemId systemIdFromAddress(const BdAddress& address)
++{
++    return {address[5], address[4], address[3], 0xFE, 0xFF, address[2], address[1], address[0]};
++}
++
++} // namespace acaia
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/acaia/DeviceInfo.hpp b/src/brew_by_weight/third_party/acaia_adapter/acaia/DeviceInfo.hpp
+new file mode 100644
+index 0000000..3ad4e54
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/acaia/DeviceInfo.hpp
+@@ -0,0 +1,29 @@
++#pragma once
++
++/*
++ * Device Information Service values for the emulated Lunar.
++ *
++ * A real Lunar 2021 exposes the Device Information Service including a System
++ * ID (see aioacaia's services.txt dump). The Make Coffee Yours app cannot see
++ * BLE addresses on iOS, so it most likely identifies the scale for the
++ * machine's offline mode through these values. Without them the Move stored an
++ * all-zero scale identity and never connected.
++ */
++
++#include <array>
++#include <cstdint>
++
++namespace acaia {
++
++using BdAddress = std::array<uint8_t, 6>; // most significant byte first, as printed
++using SystemId = std::array<uint8_t, 8>;   // little-endian, as sent over the air
++
++/**
++ * System ID derived from a public device address, as the Bluetooth DIS spec
++ * suggests: 40-bit manufacturer identifier = 0xFFFE inserted after the lower
++ * 24 address bits, followed by the 24-bit OUI.
++ * 28:37:2F:80:E3:82 -> 82 E3 80 FE FF 2F 37 28.
++ */
++SystemId systemIdFromAddress(const BdAddress& address);
++
++} // namespace acaia
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/bridge/AutoTare.hpp b/src/brew_by_weight/third_party/acaia_adapter/bridge/AutoTare.hpp
+new file mode 100644
+index 0000000..e1f03d5
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/bridge/AutoTare.hpp
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <optional>
++
++namespace bridge {
++
++/**
++ * Detects a cup being placed on (or taken off) the scale, like the auto-tare of
++ * a Lunar in its espresso modes. The Move 2.0 connects only seconds after the
++ * shot has started and never tares, so the scale has to be zero by then.
++ *
++ * A change counts when the weight moves by at least kMinLoadDg within
++ * kMaxChangeMs and then settles for kSettleMs. Pouring (water, espresso) is
++ * slower than putting a cup down and does not trigger it.
++ */
++class AutoTare {
++public:
++    static constexpr int32_t kMinLoadDg = 200;      ///< 20 g
++    static constexpr int32_t kStableDg = 5;         ///< ±0.5 g counts as steady
++    static constexpr uint32_t kSettleMs = 800;
++    static constexpr uint32_t kMaxChangeMs = 2000;
++
++    /** Feeds a relayed reading. Returns true once when a placed or removed load has settled. */
++    bool update(int32_t weightDg, uint32_t nowMs)
++    {
++        if (settled_) {
++            const bool away = std::abs(weightDg - *settled_) > kStableDg;
++            if (away && !changeStartMs_) {
++                changeStartMs_ = nowMs;
++            } else if (!away) {
++                changeStartMs_.reset();
++            }
++        }
++        if (!candidate_ || std::abs(weightDg - *candidate_) > kStableDg) {
++            candidate_ = weightDg;
++            candidateSinceMs_ = nowMs;
++            reported_ = false;
++            return false;
++        }
++        if (reported_ || nowMs - candidateSinceMs_ < kSettleMs) {
++            return false;
++        }
++        reported_ = true;
++        const bool changed = settled_ && changeStartMs_ && std::abs(*candidate_ - *settled_) >= kMinLoadDg
++            && candidateSinceMs_ - *changeStartMs_ <= kMaxChangeMs;
++        settled_ = changed ? 0 : *candidate_; // after the tare the scale reads 0
++        changeStartMs_.reset();
++        return changed;
++    }
++
++    /** Forgets the levels seen so far; the next steady weight becomes the reference. */
++    void reset()
++    {
++        candidate_.reset();
++        settled_.reset();
++        changeStartMs_.reset();
++        reported_ = false;
++    }
++
++private:
++    std::optional<int32_t> candidate_;
++    std::optional<int32_t> settled_;
++    std::optional<uint32_t> changeStartMs_;
++    uint32_t candidateSinceMs_ = 0;
++    bool reported_ = false;
++};
++
++} // namespace bridge
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/bridge/ClientIdentifier.hpp b/src/brew_by_weight/third_party/acaia_adapter/bridge/ClientIdentifier.hpp
+new file mode 100644
+index 0000000..4515b18
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/bridge/ClientIdentifier.hpp
+@@ -0,0 +1,130 @@
++#pragma once
++
++#include <cstdint>
++#include <optional>
++
++#include "common/PeerAddress.hpp"
++
++namespace bridge {
++
++/** Who is connected to the emulated Lunar. */
++enum class ClientKind : uint8_t {
++    None = 0,
++    Identifying = 1, ///< connected, not recognised yet
++    Machine = 2,     ///< the coffee machine
++    Other = 3,       ///< an app, the configurator, ...
++};
++
++const char* toString(ClientKind kind);
++
++/**
++ * Tells the coffee machine apart from other clients of the emulated Lunar.
++ *
++ * The Move 2.0 only listens: it subscribes to the weight and never writes
++ * (no ident, no heartbeat, no tare). Acaia apps send an ident right after
++ * subscribing; the configurator never subscribes to the weight. So a client
++ * that subscribes and stays silent for kQuietMs is the machine.
++ *
++ * That takes a few seconds, but the machine connects only once the shot runs
++ * and the weight has to be zeroed at once. So the machine's address is
++ * learned (if it is a stable one) and recognises the machine the moment it
++ * connects from then on.
++ */
++class ClientIdentifier {
++public:
++    static constexpr uint32_t kQuietMs = 3000;       ///< subscribed and silent this long: the machine
++    static constexpr uint32_t kSubscribeMs = 5000;   ///< not subscribed by then: not the machine
++
++    /** The machine address remembered from earlier (NVS), if any. */
++    void setKnownMachine(std::optional<PeerAddress> address) { known_ = address; }
++    const std::optional<PeerAddress>& knownMachine() const { return known_; }
++
++    void connected(const PeerAddress& address, uint32_t nowMs)
++    {
++        address_ = address;
++        connectedAtMs_ = nowMs;
++        subscribedAtMs_.reset();
++        kind_ = known_ && *known_ == address ? ClientKind::Machine : ClientKind::Identifying;
++    }
++
++    void disconnected()
++    {
++        kind_ = ClientKind::None;
++        subscribedAtMs_.reset();
++    }
++
++    /** The client subscribed to the weight notifications. */
++    void subscribed(uint32_t nowMs)
++    {
++        if (!subscribedAtMs_) {
++            subscribedAtMs_ = nowMs;
++        }
++    }
++
++    /** The client wrote an Acaia command (ident, heartbeat, tare, ...). */
++    void wrote()
++    {
++        if (kind_ == ClientKind::Identifying) {
++            kind_ = ClientKind::Other;
++        }
++    }
++
++    void tick(uint32_t nowMs)
++    {
++        if (kind_ != ClientKind::Identifying) {
++            return;
++        }
++        if (subscribedAtMs_ && nowMs - *subscribedAtMs_ >= kQuietMs) {
++            kind_ = ClientKind::Machine;
++            if (address_.isStable() && known_ != address_) {
++                known_ = address_;
++                learned_ = address_;
++            }
++        } else if (!subscribedAtMs_ && nowMs - connectedAtMs_ >= kSubscribeMs) {
++            kind_ = ClientKind::Other;
++        }
++    }
++
++    /** Forgets the machine; the next one is learned again. */
++    void forgetMachine()
++    {
++        known_.reset();
++        learned_.reset();
++    }
++
++    /** A newly learned machine address to persist, once. */
++    std::optional<PeerAddress> takeLearned()
++    {
++        auto learned = learned_;
++        learned_.reset();
++        return learned;
++    }
++
++    ClientKind kind() const { return kind_; }
++    const PeerAddress& address() const { return address_; }
++
++private:
++    std::optional<PeerAddress> known_;
++    std::optional<PeerAddress> learned_;
++    PeerAddress address_;
++    ClientKind kind_ = ClientKind::None;
++    uint32_t connectedAtMs_ = 0;
++    std::optional<uint32_t> subscribedAtMs_;
++};
++
++inline const char* toString(ClientKind kind)
++{
++    switch (kind) {
++    case ClientKind::None:
++        return "none";
++    case ClientKind::Identifying:
++        return "identifying";
++    case ClientKind::Machine:
++        return "machine";
++    case ClientKind::Other:
++        return "other device";
++    }
++    return "?";
++}
++
++} // namespace bridge
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/bridge/SoftwareTare.hpp b/src/brew_by_weight/third_party/acaia_adapter/bridge/SoftwareTare.hpp
+new file mode 100644
+index 0000000..b16ab29
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/bridge/SoftwareTare.hpp
+@@ -0,0 +1,97 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++
++namespace bridge {
++
++/**
++ * Zeroes readings instantly in software, optionally handing over to the real
++ * scale's own tare once that has taken effect.
++ *
++ * A tare command to the scale takes effect only after a few readings; until
++ * then the machine would see the full cup weight, which can end a shot at
++ * once. The offset covers that gap and is adjusted whenever the raw readings
++ * show the scale has zeroed itself, so the relayed weight stays continuous.
++ * A tare command may be sent more than once; each one that takes effect is
++ * absorbed the same way.
++ */
++class SoftwareTare {
++public:
++    /** A repeated scale tare must drop the reading by at least this much (0.1 g). */
++    static constexpr int32_t kMinRepeatStepDg = 30;
++
++    /**
++     * Remembers the raw reading and returns it relative to the zero point.
++     * Returns true in `handedOver` when this reading showed a scale tare.
++     */
++    int32_t apply(int32_t rawDg, bool* handedOver = nullptr)
++    {
++        const bool done = awaitingScaleTare_ && (scaleTared_ ? isRepeatedTare(rawDg) : isFirstTare(rawDg));
++        if (done) {
++            // The scale has zeroed itself, possibly late with espresso already in the
++            // cup, which it then zeroed as well. Keep the output continuous.
++            const int32_t lastOutputDg = lastRawDg_ - offsetDg_;
++            offsetDg_ = rawDg - lastOutputDg;
++            scaleTared_ = true;
++        }
++        lastRawDg_ = rawDg;
++        if (handedOver != nullptr) {
++            *handedOver = done;
++        }
++        return rawDg - offsetDg_;
++    }
++
++    /** Makes the last raw reading the new zero. */
++    void zero()
++    {
++        offsetDg_ = lastRawDg_;
++        awaitingScaleTare_ = false;
++        scaleTared_ = false;
++    }
++
++    /** Like zero(), then follows the real scale's tare(s) until clear() or the next zero. */
++    void zeroAndAwaitScaleTare()
++    {
++        zero();
++        awaitingScaleTare_ = offsetDg_ != 0;
++    }
++
++    /** Passes raw readings through again. */
++    void clear()
++    {
++        offsetDg_ = 0;
++        awaitingScaleTare_ = false;
++        scaleTared_ = false;
++    }
++
++    /** Stops following scale tares; the current offset stays. */
++    void stopAwaiting() { awaitingScaleTare_ = false; }
++
++    /** The last reading relative to the zero point. */
++    int32_t outputDg() const { return lastRawDg_ - offsetDg_; }
++
++    /** True while scale tares are followed (from zeroAndAwaitScaleTare() until stopAwaiting(), clear() or zero()). */
++    bool awaitingScaleTare() const { return awaitingScaleTare_; }
++    /** True once the real scale's tare has shown up in the readings. */
++    bool scaleTared() const { return scaleTared_; }
++
++private:
++    // The scale reads closer to its own new zero than to the old one. Measured
++    // against the zero point, so a scale that settles over a few readings counts too.
++    bool isFirstTare(int32_t rawDg) const { return std::abs(rawDg) < std::abs(rawDg - offsetDg_); }
++
++    // After the first tare a repeated command zeroes the scale again: the reading
++    // falls in one step to less than half. In a shot the weight only grows.
++    bool isRepeatedTare(int32_t rawDg) const
++    {
++        return lastRawDg_ - rawDg >= kMinRepeatStepDg && 2 * std::abs(rawDg) < lastRawDg_;
++    }
++
++    int32_t lastRawDg_ = 0;
++    int32_t offsetDg_ = 0;
++    bool awaitingScaleTare_ = false;
++    bool scaleTared_ = false;
++};
++
++} // namespace bridge
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/bridge/TareController.hpp b/src/brew_by_weight/third_party/acaia_adapter/bridge/TareController.hpp
+new file mode 100644
+index 0000000..f061767
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/bridge/TareController.hpp
+@@ -0,0 +1,135 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <optional>
++
++#include "bridge/AutoTare.hpp"
++#include "bridge/SoftwareTare.hpp"
++
++namespace bridge {
++
++/**
++ * When the relayed weight is zeroed and when the real scale gets a tare command.
++ *
++ * Pure logic: the caller passes the time and performs the scale writes. It makes
++ * the shot-start tare robust against what a BLE link does in practice:
++ *
++ * - The weight is zeroed in software the moment the machine connects, unless
++ *   the scale was already tared for this cup (auto-tare): the Move connects
++ *   seconds into the shot, and zeroing then would drop the first espresso.
++ * - The tare command to the scale is retried when the write fails, and resent
++ *   when the readings don't show the tare in time (lost write, busy scale).
++ * - A machine that drops the connection and reconnects within the grace period
++ *   is still in the same shot: the zero point is kept, not set again mid-shot.
++ * - Without `tareScale` the real scale is left alone: the zero is a software
++ *   offset only, and it stays until the next tare (the scale display keeps
++ *   showing the full weight).
++ */
++class TareController {
++public:
++    static constexpr uint32_t kConfirmMs = 1500;     ///< resend if the scale hasn't tared by then
++    static constexpr uint32_t kFailedRetryMs = 100;  ///< retry after a failed write
++    static constexpr int kMaxSends = 3;
++    static constexpr uint32_t kReconnectGraceMs = 10000;
++    static constexpr uint32_t kLateTareWindowMs = 5000; ///< after the last send, a tare may still show up
++
++    struct Options {
++        /** Keep the zero on connect when less than a cup's weight is on the scale (auto-tare on). */
++        bool keepTaredZeroOnConnect = false;
++        /** Send tare commands to the real scale; otherwise zero in software only. */
++        bool tareScale = true;
++    };
++
++    enum class Connect {
++        Zeroed,        ///< weight zeroed, scale tare started
++        KeptReconnect, ///< same shot as before the dropout
++        KeptTared,     ///< scale already tared for this cup
++    };
++
++    TareController() = default;
++    explicit TareController(Options options) : options_(options) {}
++
++    /** Takes effect with the next connect or tare. */
++    void setOptions(Options options) { options_ = options; }
++
++    Connect clientConnected(uint32_t nowMs)
++    {
++        if (disconnectedAtMs_ && nowMs - *disconnectedAtMs_ < kReconnectGraceMs && zeroActive_) {
++            disconnectedAtMs_.reset();
++            return Connect::KeptReconnect;
++        }
++        disconnectedAtMs_.reset();
++        if (options_.keepTaredZeroOnConnect && std::abs(software_.outputDg()) < AutoTare::kMinLoadDg) {
++            return Connect::KeptTared;
++        }
++        tare(nowMs);
++        return Connect::Zeroed;
++    }
++
++    void clientDisconnected(uint32_t nowMs) { disconnectedAtMs_ = nowMs; }
++
++    /** Zeroes the weight now and starts taring the real scale. */
++    void tare(uint32_t nowMs)
++    {
++        zeroActive_ = true;
++        sends_ = 0;
++        nextSendMs_ = nowMs;
++        if (options_.tareScale) {
++            software_.zeroAndAwaitScaleTare();
++        } else {
++            software_.zero(); // scaleTareDue() stays false
++        }
++    }
++
++    /** True when a tare command should be sent to the real scale now. */
++    bool scaleTareDue(uint32_t nowMs) const
++    {
++        if (!zeroActive_ || !options_.tareScale || sends_ >= kMaxSends || static_cast<int32_t>(nowMs - nextSendMs_) < 0) {
++            return false;
++        }
++        // Always send once; resend only while a tare is still expected.
++        return sends_ == 0 || (software_.awaitingScaleTare() && !software_.scaleTared());
++    }
++
++    /** Reports the result of the write scaleTareDue() asked for. */
++    void scaleTareSent(bool ok, uint32_t nowMs)
++    {
++        sends_++;
++        lastSendMs_ = nowMs;
++        nextSendMs_ = nowMs + (ok ? kConfirmMs : kFailedRetryMs);
++    }
++
++    /** Ends tare tracking when no more scale tares can show up, and the shot after the grace period. */
++    void tick(uint32_t nowMs)
++    {
++        const bool sendsDone = software_.scaleTared() || sends_ >= kMaxSends;
++        if (software_.awaitingScaleTare() && sends_ > 0 && sendsDone && nowMs - lastSendMs_ >= kLateTareWindowMs) {
++            software_.stopAwaiting(); // a weight drop from now on is real, e.g. the cup taken off
++        }
++        if (disconnectedAtMs_ && nowMs - *disconnectedAtMs_ >= kReconnectGraceMs) {
++            disconnectedAtMs_.reset();
++            if (options_.tareScale) {
++                software_.clear(); // the scale has its own zero by now
++            }
++            zeroActive_ = false;
++        }
++    }
++
++    int32_t apply(int32_t rawDg, bool* handedOver = nullptr) { return software_.apply(rawDg, handedOver); }
++
++    int32_t outputDg() const { return software_.outputDg(); }
++    int sends() const { return sends_; }
++    bool scaleTared() const { return software_.scaleTared(); }
++
++private:
++    Options options_;
++    SoftwareTare software_;
++    std::optional<uint32_t> disconnectedAtMs_;
++    uint32_t nextSendMs_ = 0;
++    uint32_t lastSendMs_ = 0;
++    int sends_ = 0;
++    bool zeroActive_ = false;
++};
++
++} // namespace bridge
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/common/Packet.hpp b/src/brew_by_weight/third_party/acaia_adapter/common/Packet.hpp
+new file mode 100644
+index 0000000..37638aa
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/common/Packet.hpp
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++#include <span>
++
++/** Fixed-capacity byte buffer, so encoders never touch the heap. */
++template <std::size_t Capacity>
++class Packet {
++public:
++    Packet() = default;
++    Packet(std::initializer_list<uint8_t> bytes)
++    {
++        for (uint8_t b : bytes) {
++            push(b);
++        }
++    }
++
++    bool push(uint8_t b)
++    {
++        if (size_ >= Capacity) {
++            overflow_ = true;
++            return false;
++        }
++        data_[size_++] = b;
++        return true;
++    }
++
++    std::span<const uint8_t> bytes() const { return {data_.data(), size_}; }
++    const uint8_t* data() const { return data_.data(); }
++    std::size_t size() const { return size_; }
++    bool empty() const { return size_ == 0; }
++    /** True if a push was dropped because the buffer was full. */
++    bool overflowed() const { return overflow_; }
++    uint8_t operator[](std::size_t i) const { return data_[i]; }
++
++private:
++    std::array<uint8_t, Capacity> data_{};
++    std::size_t size_ = 0;
++    bool overflow_ = false;
++};
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/common/PeerAddress.hpp b/src/brew_by_weight/third_party/acaia_adapter/common/PeerAddress.hpp
+new file mode 100644
+index 0000000..242c977
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/common/PeerAddress.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++/** A Bluetooth device address as NimBLE stores it: value[0] is the least significant byte. */
++struct PeerAddress {
++    static constexpr uint8_t kPublic = 0;
++    static constexpr uint8_t kRandom = 1;
++
++    std::array<uint8_t, 6> value{};
++    uint8_t type = kPublic;
++
++    bool operator==(const PeerAddress&) const = default;
++
++    /**
++     * Public and static random addresses stay the same across connections.
++     * Resolvable private addresses (phones, most computers) change every few
++     * minutes and are useless for recognising a device again.
++     */
++    bool isStable() const { return type == kPublic || (type == kRandom && (value[5] & 0xC0) == 0xC0); }
++
++    /** "AA:BB:CC:DD:EE:FF", most significant byte first. */
++    std::string toString() const
++    {
++        char text[18];
++        std::snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X", value[5], value[4], value[3], value[2],
++                      value[1], value[0]);
++        return text;
++    }
++};
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/AdvertisingData.cpp b/src/brew_by_weight/third_party/acaia_adapter/scale/AdvertisingData.cpp
+new file mode 100644
+index 0000000..a519fdb
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/AdvertisingData.cpp
+@@ -0,0 +1,94 @@
++#include "scale/AdvertisingData.hpp"
++
++#include <algorithm>
++
++namespace scale {
++
++namespace {
++
++constexpr uint8_t kIncompleteServices16 = 0x02;
++constexpr uint8_t kCompleteServices16 = 0x03;
++constexpr uint8_t kIncompleteServices128 = 0x06;
++constexpr uint8_t kCompleteServices128 = 0x07;
++constexpr uint8_t kShortenedLocalName = 0x08;
++constexpr uint8_t kCompleteLocalName = 0x09;
++
++/**
++ * Calls `visit(type, value)` for each AD structure; stops when it returns true.
++ * Skips zero padding instead of stopping at it (see header).
++ */
++template <class Visitor>
++void forEachStructure(std::span<const uint8_t> payload, Visitor visit)
++{
++    std::size_t i = 0;
++    while (i < payload.size()) {
++        const std::size_t length = payload[i];
++        if (length == 0) {
++            i++; // padding
++            continue;
++        }
++        if (i + length >= payload.size()) {
++            return; // truncated structure
++        }
++        if (visit(payload[i + 1], payload.subspan(i + 2, length - 1))) {
++            return;
++        }
++        i += length + 1;
++    }
++}
++
++} // namespace
++
++std::string_view findLocalName(std::span<const uint8_t> payload)
++{
++    std::string_view complete;
++    std::string_view shortened;
++    forEachStructure(payload, [&](uint8_t type, std::span<const uint8_t> value) {
++        const std::string_view text{reinterpret_cast<const char*>(value.data()), value.size()};
++        if (type == kCompleteLocalName) {
++            complete = text;
++            return true;
++        }
++        if (type == kShortenedLocalName && shortened.empty()) {
++            shortened = text;
++        }
++        return false;
++    });
++    return complete.empty() ? shortened : complete;
++}
++
++bool advertisesService16(std::span<const uint8_t> payload, uint16_t uuid)
++{
++    bool found = false;
++    forEachStructure(payload, [&](uint8_t type, std::span<const uint8_t> value) {
++        if (type != kIncompleteServices16 && type != kCompleteServices16) {
++            return false;
++        }
++        for (std::size_t i = 0; i + 1 < value.size(); i += 2) {
++            if ((value[i] | value[i + 1] << 8) == uuid) {
++                found = true;
++            }
++        }
++        return found;
++    });
++    return found;
++}
++
++bool advertisesService128(std::span<const uint8_t> payload, const Uuid128& uuid)
++{
++    bool found = false;
++    forEachStructure(payload, [&](uint8_t type, std::span<const uint8_t> value) {
++        if (type != kIncompleteServices128 && type != kCompleteServices128) {
++            return false;
++        }
++        for (std::size_t i = 0; i + 16 <= value.size(); i += 16) {
++            if (std::equal(uuid.begin(), uuid.end(), value.begin() + static_cast<std::ptrdiff_t>(i))) {
++                found = true;
++            }
++        }
++        return found;
++    });
++    return found;
++}
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/AdvertisingData.hpp b/src/brew_by_weight/third_party/acaia_adapter/scale/AdvertisingData.hpp
+new file mode 100644
+index 0000000..c4ae243
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/AdvertisingData.hpp
+@@ -0,0 +1,52 @@
++#pragma once
++
++/*
++ * Parsing of raw advertising data (advertisement followed by scan response).
++ *
++ * Unlike esp-nimble-cpp's parser, these skip zero padding instead of stopping
++ * at it. The Eureka Precisa pads its advertisement to 31 bytes with zeros and
++ * sends its name in the scan response behind that padding.
++ */
++
++#include <array>
++#include <cstdint>
++#include <span>
++#include <string_view>
++
++namespace scale {
++
++/** 128-bit UUID in over-the-air (little-endian) byte order. */
++using Uuid128 = std::array<uint8_t, 16>;
++
++namespace detail {
++
++constexpr uint8_t hexValue(char c)
++{
++    return static_cast<uint8_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
++}
++
++} // namespace detail
++
++/** Parses "91341521-BAC2-42D9-BBB3-942F7A10976C" at compile time. */
++consteval Uuid128 uuid128(const char (&text)[37])
++{
++    Uuid128 uuid{};
++    std::size_t out = 16;
++    for (std::size_t i = 0; i < 36; i++) {
++        if (text[i] == '-') {
++            continue;
++        }
++        uuid[--out] = static_cast<uint8_t>(detail::hexValue(text[i]) << 4 | detail::hexValue(text[i + 1]));
++        i++;
++    }
++    return uuid;
++}
++
++/** Complete local name, else the shortened one, else empty. */
++std::string_view findLocalName(std::span<const uint8_t> payload);
++
++bool advertisesService16(std::span<const uint8_t> payload, uint16_t uuid);
++
++bool advertisesService128(std::span<const uint8_t> payload, const Uuid128& uuid);
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/Bytes.hpp b/src/brew_by_weight/third_party/acaia_adapter/scale/Bytes.hpp
+new file mode 100644
+index 0000000..6ea893c
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/Bytes.hpp
+@@ -0,0 +1,67 @@
++#pragma once
++
++/** Byte-order and checksum helpers shared by the scale drivers. */
++
++#include <cstdint>
++#include <cstring>
++#include <span>
++
++namespace scale::bytes {
++
++inline uint16_t be16(std::span<const uint8_t> d, std::size_t i)
++{
++    return static_cast<uint16_t>(d[i] << 8 | d[i + 1]);
++}
++
++inline uint16_t le16(std::span<const uint8_t> d, std::size_t i)
++{
++    return static_cast<uint16_t>(d[i] | d[i + 1] << 8);
++}
++
++inline uint32_t be24(std::span<const uint8_t> d, std::size_t i)
++{
++    return static_cast<uint32_t>(d[i]) << 16 | static_cast<uint32_t>(d[i + 1]) << 8 | d[i + 2];
++}
++
++inline uint32_t le24(std::span<const uint8_t> d, std::size_t i)
++{
++    return d[i] | static_cast<uint32_t>(d[i + 1]) << 8 | static_cast<uint32_t>(d[i + 2]) << 16;
++}
++
++inline uint32_t be32(std::span<const uint8_t> d, std::size_t i)
++{
++    return static_cast<uint32_t>(d[i]) << 24 | be24(d, i + 1);
++}
++
++inline uint32_t le32(std::span<const uint8_t> d, std::size_t i)
++{
++    return le24(d, i) | static_cast<uint32_t>(d[i + 3]) << 24;
++}
++
++inline float leFloat(std::span<const uint8_t> d, std::size_t i)
++{
++    const uint32_t raw = le32(d, i);
++    float value;
++    std::memcpy(&value, &raw, sizeof(value));
++    return value;
++}
++
++inline uint8_t xorOf(std::span<const uint8_t> d)
++{
++    uint8_t x = 0;
++    for (uint8_t b : d) {
++        x ^= b;
++    }
++    return x;
++}
++
++inline uint8_t sumOf(std::span<const uint8_t> d)
++{
++    uint8_t s = 0;
++    for (uint8_t b : d) {
++        s = static_cast<uint8_t>(s + b);
++    }
++    return s;
++}
++
++} // namespace scale::bytes
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/Driver.cpp b/src/brew_by_weight/third_party/acaia_adapter/scale/Driver.cpp
+new file mode 100644
+index 0000000..5246246
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/Driver.cpp
+@@ -0,0 +1,36 @@
++#include "scale/Driver.hpp"
++
++namespace scale {
++
++void Driver::tick(Transport& transport, uint32_t nowMs)
++{
++    nowMs_ = nowMs;
++    // Send due writes in the order they were scheduled.
++    std::size_t kept = 0;
++    for (std::size_t i = 0; i < pendingCount_; i++) {
++        if (static_cast<int32_t>(nowMs - pending_[i].dueMs) >= 0) {
++            transport.write(pending_[i].bytes.bytes());
++        } else {
++            pending_[kept++] = pending_[i];
++        }
++    }
++    pendingCount_ = kept;
++    onTick(transport, nowMs);
++}
++
++bool Driver::schedule(uint32_t delayMs, std::span<const uint8_t> bytes)
++{
++    if (pendingCount_ >= pending_.size()) {
++        return false;
++    }
++    Pending& pending = pending_[pendingCount_];
++    pending.dueMs = nowMs_ + delayMs;
++    pending.bytes = Packet<24>{};
++    for (uint8_t b : bytes) {
++        pending.bytes.push(b);
++    }
++    pendingCount_++;
++    return true;
++}
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/Driver.hpp b/src/brew_by_weight/third_party/acaia_adapter/scale/Driver.hpp
+new file mode 100644
+index 0000000..b2b0cc5
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/Driver.hpp
+@@ -0,0 +1,176 @@
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <string_view>
++#include <vector>
++
++#include "common/Packet.hpp"
++
++namespace scale {
++
++/** One weight sample from a physical scale. */
++struct Reading {
++    int32_t weightDg; // 0.1 g
++};
++
++/** Rounds finer scale resolutions to the 0.1 g the bridge relays. */
++constexpr int32_t fromCentigrams(int32_t cg)
++{
++    return (cg >= 0 ? cg + 5 : cg - 5) / 10;
++}
++
++constexpr int32_t fromMilligrams(int32_t mg)
++{
++    return (mg >= 0 ? mg + 50 : mg - 50) / 100;
++}
++
++inline int32_t fromGrams(float grams)
++{
++    return static_cast<int32_t>(std::lround(grams * 10.0f));
++}
++
++/** Scale-independent commands the bridge can forward. */
++enum class Command {
++    Tare,
++    TimerStart,
++    TimerStop,
++    TimerReset,
++};
++
++/** What a scan saw. */
++struct Advertisement {
++    std::string_view name;
++    std::span<const uint8_t> payload; // raw advertising data + scan response
++};
++
++enum class WriteMode {
++    Auto, // pick from the characteristic's properties, preferring write without response
++    WithResponse,
++    WithoutResponse,
++};
++
++/** GATT layout a driver needs. UUID strings in NimBLEUUID format ("fff0" or 128-bit). */
++struct GattProfile {
++    const char* service;
++    const char* notify;
++    const char* write; // nullptr for scales that take no commands
++    WriteMode writeMode = WriteMode::Auto;
++};
++
++/** Link to the connected scale; implemented by the BLE client. */
++class Transport {
++public:
++    virtual ~Transport() = default;
++    virtual bool write(std::span<const uint8_t> data) = 0;
++    /** Reads a characteristic of the profile's service. */
++    virtual std::optional<std::vector<uint8_t>> read(const char* characteristicUuid) = 0;
++};
++
++/** Observer for everything a scale reports. */
++class Listener {
++public:
++    virtual ~Listener() = default;
++    virtual void onScaleConnected(std::string_view driverName) = 0;
++    virtual void onScaleDisconnected() = 0;
++    virtual void onReading(const Reading& reading) = 0;
++};
++
++/**
++ * Protocol strategy for one scale model. Drivers only translate bytes; the BLE
++ * client owns scanning, connecting and subscribing. All methods run on the
++ * app task, never concurrently.
++ *
++ * To add a scale: subclass Driver, give it `static constexpr const char* kName`
++ * and `static bool matches(const Advertisement&)`, and register it in
++ * scale/drivers/Drivers.cpp.
++ */
++class Driver {
++public:
++    virtual ~Driver() = default;
++
++    virtual std::string_view name() const = 0;
++    virtual const GattProfile& profile() const = 0;
++
++    /** Called by the client once notifications are enabled. */
++    void connected(Transport& transport, uint32_t nowMs)
++    {
++        nowMs_ = nowMs;
++        onConnected(transport);
++    }
++
++    /** Called by the client every ~50 ms: sends due scheduled writes, then onTick(). */
++    void tick(Transport& transport, uint32_t nowMs);
++
++    /** Called for every notification on the profile's notify characteristic. */
++    virtual void onNotify(std::span<const uint8_t> data) = 0;
++
++    /** Returns false if the scale does not support the command. */
++    virtual bool send(Command command, Transport& transport) = 0;
++
++    void setListener(Listener* listener) { listener_ = listener; }
++
++protected:
++    /** Handshake after subscribing. Use schedule() for delayed steps. */
++    virtual void onConnected(Transport& transport) { (void)transport; }
++
++    /** Periodic work such as heartbeats. */
++    virtual void onTick(Transport& transport, uint32_t nowMs)
++    {
++        (void)transport;
++        (void)nowMs;
++    }
++
++    void publish(const Reading& reading)
++    {
++        if (listener_ != nullptr) {
++            listener_->onReading(reading);
++        }
++    }
++
++    /** Queues a write `delayMs` from now. Returns false if the queue is full. */
++    bool schedule(uint32_t delayMs, std::span<const uint8_t> bytes);
++
++    /** Writes now and once more after `gapMs`; some scales drop single commands. */
++    bool sendTwice(Transport& transport, std::span<const uint8_t> bytes, uint32_t gapMs = 200)
++    {
++        const bool sent = transport.write(bytes);
++        schedule(gapMs, bytes);
++        return sent;
++    }
++
++private:
++    struct Pending {
++        uint32_t dueMs;
++        Packet<24> bytes;
++    };
++
++    Listener* listener_ = nullptr;
++    uint32_t nowMs_ = 0;
++    std::array<Pending, 8> pending_{};
++    std::size_t pendingCount_ = 0;
++};
++
++/**
++ * Base for drivers whose notifications decode without state: `Self` provides
++ * `static constexpr const char* kName` and
++ * `static std::optional<Reading> decode(std::span<const uint8_t>)`.
++ */
++template <class Self>
++class DecodingDriver : public Driver {
++public:
++    std::string_view name() const override { return Self::kName; }
++
++    void onNotify(std::span<const uint8_t> data) override
++    {
++        if (auto reading = Self::decode(data)) {
++            publish(*reading);
++        }
++    }
++};
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/DriverRegistry.hpp b/src/brew_by_weight/third_party/acaia_adapter/scale/DriverRegistry.hpp
+new file mode 100644
+index 0000000..8558a23
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/DriverRegistry.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include <memory>
++#include <string_view>
++#include <vector>
++
++#include "scale/Driver.hpp"
++
++namespace scale {
++
++/** Factory that picks a driver for an advertising scale. First match wins. */
++class DriverRegistry {
++public:
++    struct Entry {
++        std::string_view name;
++        bool (*matches)(const Advertisement&);
++        std::unique_ptr<Driver> (*create)();
++    };
++
++    template <class D>
++    void add()
++    {
++        entries_.push_back({D::kName, &D::matches, [] () -> std::unique_ptr<Driver> { return std::make_unique<D>(); }});
++    }
++
++    const Entry* find(const Advertisement& advertisement) const
++    {
++        for (const auto& entry : entries_) {
++            if (entry.matches(advertisement)) {
++                return &entry;
++            }
++        }
++        return nullptr;
++    }
++
++    const std::vector<Entry>& entries() const { return entries_; }
++
++private:
++    std::vector<Entry> entries_;
++};
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/NameMatch.hpp b/src/brew_by_weight/third_party/acaia_adapter/scale/NameMatch.hpp
+new file mode 100644
+index 0000000..cfa44e4
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/NameMatch.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++
++/** Case-insensitive name matching for scale advertisements. */
++
++#include <algorithm>
++#include <cctype>
++#include <string_view>
++
++namespace scale {
++
++inline bool equalsIgnoreCase(char a, char b)
++{
++    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
++}
++
++inline bool startsWithIgnoreCase(std::string_view text, std::string_view prefix)
++{
++    return text.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), text.begin(), equalsIgnoreCase);
++}
++
++inline bool containsIgnoreCase(std::string_view text, std::string_view part)
++{
++    return std::search(text.begin(), text.end(), part.begin(), part.end(), equalsIgnoreCase) != text.end();
++}
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/drivers/BookooThemis.cpp b/src/brew_by_weight/third_party/acaia_adapter/scale/drivers/BookooThemis.cpp
+new file mode 100644
+index 0000000..5563c94
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/drivers/BookooThemis.cpp
+@@ -0,0 +1,58 @@
++#include "scale/drivers/BookooThemis.hpp"
++
++#include "scale/Bytes.hpp"
++#include "scale/NameMatch.hpp"
++
++namespace scale {
++
++namespace {
++
++constexpr GattProfile kProfile{"0ffe", "ff11", "ff12", WriteMode::Auto};
++
++constexpr uint8_t kProduct = 0x03;
++constexpr uint8_t kWeightFrame = 0x0B;
++constexpr std::size_t kWeightFrameLength = 20;
++
++} // namespace
++
++bool BookooThemis::matches(const Advertisement& advertisement)
++{
++    return containsIgnoreCase(advertisement.name, "bookoo_sc");
++}
++
++std::optional<Reading> BookooThemis::decode(std::span<const uint8_t> data)
++{
++    if (data.size() < kWeightFrameLength || data[0] != kProduct || data[1] != kWeightFrame) {
++        return std::nullopt;
++    }
++    const auto centigrams = static_cast<int32_t>(bytes::be24(data, 7));
++    return Reading{fromCentigrams(data[6] == '-' ? -centigrams : centigrams)};
++}
++
++std::optional<BookooThemis::Frame> BookooThemis::encode(Command command)
++{
++    switch (command) {
++    case Command::Tare:
++        return Frame{0x03, 0x0A, 0x01, 0x00, 0x00, 0x08};
++    case Command::TimerStart:
++        return Frame{0x03, 0x0A, 0x04, 0x00, 0x00, 0x0A};
++    case Command::TimerStop:
++        return Frame{0x03, 0x0A, 0x05, 0x00, 0x00, 0x0D};
++    case Command::TimerReset:
++        return Frame{0x03, 0x0A, 0x06, 0x00, 0x00, 0x0C};
++    }
++    return std::nullopt;
++}
++
++const GattProfile& BookooThemis::profile() const
++{
++    return kProfile;
++}
++
++bool BookooThemis::send(Command command, Transport& transport)
++{
++    const auto bytes = encode(command);
++    return bytes && transport.write(*bytes);
++}
++
++} // namespace scale
+diff --git a/src/brew_by_weight/third_party/acaia_adapter/scale/drivers/BookooThemis.hpp b/src/brew_by_weight/third_party/acaia_adapter/scale/drivers/BookooThemis.hpp
+new file mode 100644
+index 0000000..cdb3ce9
+--- /dev/null
++++ b/src/brew_by_weight/third_party/acaia_adapter/scale/drivers/BookooThemis.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++
++/*
++ * Bookoo Themis (Mini, Ultra).
++ *
++ * Sources: Bookoo's official protocol docs (BooKooCode/OpenSource), Beanconqueror
++ * bokooScale.ts, Decent de1app, AcaiaArduinoBLE. Confidence: four sources.
++ *
++ * Service 0FFE, notify FF11, write FF12.
++ * Weight frame (20 bytes): 03 0B <ms u24> <unit> <sign '+'|'-'> <u24 BE, 0.01 g> ...
++ * The Ultra also sends 20-byte 03 0F / 03 0D frames, so [1] must be checked.
++ * Commands: 03 0A d1 d2 d3 cs; the literal bytes all implementations use are
++ * kept even where cs is not the documented XOR (the scale accepts them).
++ */
++
++#include <array>
++#include <optional>
++
++#include "scale/Driver.hpp"
++
++namespace scale {
++
++class BookooThemis : public DecodingDriver<BookooThemis> {
++public:
++    static constexpr const char* kName = "Bookoo Themis";
++    static bool matches(const Advertisement& advertisement);
++
++    using Frame = std::array<uint8_t, 6>;
++    static std::optional<Reading> decode(std::span<const uint8_t> data);
++    static std::optional<Frame> encode(Command command);
++
++    const GattProfile& profile() const override;
++    bool send(Command command, Transport& transport) override;
++};
++
++} // namespace scale
+diff --git a/src/config/build_info.h b/src/config/build_info.h
+index a1e3f4f..c942045 100644
+--- a/src/config/build_info.h
++++ b/src/config/build_info.h
+@@ -4,7 +4,7 @@
+ #include "../../include/git_info.h"
+ 
+ // Build information - BUILD_FIRMWARE_VERSION is automatically updated by release scripts
+-#define BUILD_FIRMWARE_VERSION "1.4.0"                                          // Firmware version string (updated by release automation)
++#define BUILD_FIRMWARE_VERSION "1.4.0-bbw.1.1"                                        // Firmware version string (updated by release automation)
+ // BUILD_NUMBER is now defined in git_info.h as an auto-incrementing integer
+ #define BUILD_DATE __DATE__                                                // Compiler-provided build date
+ #define BUILD_TIME __TIME__                                                // Compiler-provided build time
+diff --git a/src/config/system.h b/src/config/system.h
+index be5271e..7d56eef 100644
+--- a/src/config/system.h
++++ b/src/config/system.h
+@@ -96,6 +96,16 @@
+ #define SYS_ENABLE_REALTIME_HEARTBEAT 1                                            // Enable Core 0/Core 1 heartbeat logging (0=disabled, 1=enabled)
+ #define SYS_REALTIME_HEARTBEAT_INTERVAL_MS 10000                                   // Heartbeat interval in milliseconds
+ 
++//------------------------------------------------------------------------------
++// FIRMWARE VALIDATION (OTA ROLLBACK PROTECTION)
++//------------------------------------------------------------------------------
++// After an OTA update the bootloader boots the new firmware in "pending verify"
++// state. If it resets before confirming itself, the bootloader returns to the
++// previous firmware. Confirmation happens once the system has run healthy for
++// this long, or immediately when a new BLE update starts (proves OTA works).
++#define SYS_FIRMWARE_VALIDATION_DELAY_MS (60 * 1000)                           // Healthy uptime required before confirming a new firmware
++#define SYS_FIRMWARE_VALIDATION_CHECK_INTERVAL_MS 5000                         // Confirmation check/retry interval (esp_timer)
++
+ //------------------------------------------------------------------------------
+ // PRINTF FORMAT STRINGS
+ //------------------------------------------------------------------------------
+diff --git a/src/main.cpp b/src/main.cpp
+index e802e21..d780e8d 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,7 @@
+ #include "tasks/weight_sampling_task.h"
+ #include "tasks/grind_control_task.h"
+ #include "tasks/file_io_task.h"
++#include "system/firmware_validator.h"
+ 
+ HardwareManager hardware_manager;
+ StateMachine state_machine;
+@@ -58,6 +59,9 @@ void setup() {
+     
+     // Early startup heartbeat - helps capture initialization sequence
+     LOG_BLE("[STARTUP] Initializing ESP32-S3 Coffee Scale - Build %d - Core1 active\n", BUILD_NUMBER);
++
++    // OTA rollback protection: a new firmware stays unconfirmed until it has proven itself
++    firmware_validator.init();
+     
+     // Initialize LittleFS once - format if necessary
+     if (!LittleFS.begin(true)) {
+@@ -135,6 +139,9 @@ void setup() {
+     }
+     
+     LOG_BLE("✅ TaskManager initialized successfully\n");
++
++    // Confirm a freshly installed firmware once it has run healthy for a while
++    firmware_validator.start_auto_confirm([] { return task_manager.are_tasks_healthy(); });
+     
+     // Initialize remaining task modules that depend on TaskManager queues
+     file_io_task.init(task_manager.get_file_io_queue());
+diff --git a/src/system/firmware_validator.cpp b/src/system/firmware_validator.cpp
+new file mode 100644
+index 0000000..e76a347
+--- /dev/null
++++ b/src/system/firmware_validator.cpp
+@@ -0,0 +1,131 @@
++#include "firmware_validator.h"
++
++#include <Arduino.h>
++#include <esp_ota_ops.h>
++
++#include "../config/constants.h"
++
++FirmwareValidator firmware_validator;
++
++/*
++ * Overrides the weak hook in the Arduino core (esp32-hal-misc.c, C linkage).
++ * Returning true stops initArduino() from confirming the running firmware, so
++ * the bootloader's rollback protection stays armed until ensure_confirmed() runs.
++ */
++extern "C" bool verifyRollbackLater() {
++    return true;
++}
++
++namespace {
++
++bool read_running_state(const esp_partition_t** running_out, esp_ota_img_states_t* state_out) {
++    const esp_partition_t* running = esp_ota_get_running_partition();
++    *running_out = running;
++    return running && esp_ota_get_state_partition(running, state_out) == ESP_OK;
++}
++
++}  // namespace
++
++void FirmwareValidator::init() {
++    if (!mutex) {
++        mutex = xSemaphoreCreateMutex();
++    }
++
++    const esp_partition_t* running = nullptr;
++    esp_ota_img_states_t ota_state;
++    if (!read_running_state(&running, &ota_state)) {
++        state = State::NOT_APPLICABLE;
++        LOG_BLE("[FW] Running from %s - no OTA validation needed\n", running ? running->label : "?");
++        return;
++    }
++
++    if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
++        state = State::PENDING;
++        LOG_BLE("[FW] New firmware on %s is pending verification (rollback armed, confirm after %lus)\n",
++                running->label, (unsigned long)(SYS_FIRMWARE_VALIDATION_DELAY_MS / 1000));
++    } else {
++        state = State::VALID;
++        LOG_BLE("[FW] Firmware on %s already valid (state %d)\n", running->label, (int)ota_state);
++    }
++}
++
++void FirmwareValidator::start_auto_confirm(HealthCheck tasks_healthy) {
++    health_check = tasks_healthy;
++    if (!is_pending() || timer) {
++        return;
++    }
++
++    const esp_timer_create_args_t args = {
++        .callback = &FirmwareValidator::timer_callback,
++        .arg = this,
++        .dispatch_method = ESP_TIMER_TASK,
++        .name = "fw_validator",
++        .skip_unhandled_events = true,
++    };
++    if (esp_timer_create(&args, &timer) != ESP_OK ||
++        esp_timer_start_periodic(timer, SYS_FIRMWARE_VALIDATION_CHECK_INTERVAL_MS * 1000ULL) != ESP_OK) {
++        LOG_BLE("[FW] ERROR: could not start confirmation timer - confirming on next BLE update only\n");
++        timer = nullptr;
++    }
++}
++
++void FirmwareValidator::timer_callback(void* arg) {
++    auto* self = static_cast<FirmwareValidator*>(arg);
++    if (!self->is_pending()) {
++        self->stop_timer();
++        return;
++    }
++    if (millis() < SYS_FIRMWARE_VALIDATION_DELAY_MS) {
++        return;
++    }
++    if (self->health_check && !self->health_check()) {
++        return;
++    }
++    if (self->ensure_confirmed("healthy uptime reached")) {
++        self->stop_timer();
++    }
++}
++
++void FirmwareValidator::stop_timer() {
++    if (timer) {
++        esp_timer_stop(timer);  // safe from the timer's own callback; handle is kept
++    }
++}
++
++bool FirmwareValidator::ensure_confirmed(const char* reason) {
++    if (mutex) {
++        xSemaphoreTake(mutex, portMAX_DELAY);
++    }
++
++    bool confirmed = true;
++    const esp_partition_t* running = nullptr;
++    esp_ota_img_states_t ota_state;
++    if (read_running_state(&running, &ota_state) && ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
++        const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
++        if (err == ESP_OK) {
++            state = State::CONFIRMED;
++            LOG_BLE("[FW] Firmware confirmed (%s) - rollback disarmed\n", reason);
++        } else {
++            confirmed = false;
++            failed_attempts = failed_attempts < UINT8_MAX ? failed_attempts + 1 : failed_attempts;
++            LOG_BLE("[FW] ERROR: confirming firmware failed (%s, attempt %u): %s\n",
++                    reason, (unsigned)failed_attempts, esp_err_to_name(err));
++        }
++    } else if (state == State::PENDING) {
++        state = State::CONFIRMED;  // confirmed elsewhere in the meantime
++    }
++
++    if (mutex) {
++        xSemaphoreGive(mutex);
++    }
++    return confirmed;
++}
++
++const char* FirmwareValidator::get_state_text() const {
++    switch (get_state()) {
++        case State::PENDING:   return failed_attempts > 0 ? "error" : "pending";
++        case State::CONFIRMED: return "confirmed";
++        case State::VALID:     return "valid";
++        default:               return "n/a";
++    }
++}
+diff --git a/src/system/firmware_validator.h b/src/system/firmware_validator.h
+new file mode 100644
+index 0000000..9395e68
+--- /dev/null
++++ b/src/system/firmware_validator.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/semphr.h>
++
++/**
++ * FirmwareValidator - confirms a freshly installed OTA firmware.
++ *
++ * The bootloader supports app rollback, but the Arduino core confirms every
++ * new firmware immediately at startup (weak verifyRollbackLater() == false).
++ * This module overrides that hook so a new firmware stays in "pending verify"
++ * state until it has proven itself:
++ *
++ *  - all FreeRTOS tasks are running and the system stayed up for
++ *    SYS_FIRMWARE_VALIDATION_DELAY_MS without a reset (checked by a periodic
++ *    esp_timer, independent of how busy the application tasks are), or
++ *  - a new BLE update starts (ESP-IDF refuses esp_ota_begin() while the
++ *    running firmware is unconfirmed, so the OTA handler confirms first and
++ *    rejects the update if that fails).
++ *
++ * Any reset before confirmation (crash, watchdog, power loss) makes the
++ * bootloader start the previous firmware again. This keeps the grinder
++ * updatable over Bluetooth even without USB access.
++ *
++ * Firmware flashed over USB (or booted from the factory partition) is not
++ * pending and is left untouched.
++ */
++class FirmwareValidator {
++public:
++    using HealthCheck = bool (*)();
++
++    enum class State : uint8_t {
++        NOT_APPLICABLE,  // factory partition / no OTA data
++        PENDING,         // waiting for confirmation, rollback armed
++        CONFIRMED,       // confirmed by this firmware
++        VALID,           // already valid at boot
++    };
++
++    /** Reads the OTA state of the running partition. Call once early in setup(). */
++    void init();
++
++    /**
++     * Starts the periodic confirmation check. Call once after all tasks exist.
++     * @param tasks_healthy returns true while all application tasks are running
++     */
++    void start_auto_confirm(HealthCheck tasks_healthy);
++
++    /**
++     * Confirms the running firmware right now if it is still pending.
++     * Thread-safe. Reads the real partition state, so it also works if init()
++     * was not called.
++     * @return true if the running firmware is not pending (anymore)
++     */
++    bool ensure_confirmed(const char* reason);
++
++    State get_state() const { return state.load(); }
++    bool is_pending() const { return get_state() == State::PENDING; }
++
++    /** Short text for the System Info page, e.g. "confirmed". */
++    const char* get_state_text() const;
++
++private:
++    static void timer_callback(void* arg);
++    void stop_timer();
++
++    std::atomic<State> state{State::NOT_APPLICABLE};
++    HealthCheck health_check = nullptr;
++    esp_timer_handle_t timer = nullptr;
++    SemaphoreHandle_t mutex = nullptr;
++    uint8_t failed_attempts = 0;
++};
++
++extern FirmwareValidator firmware_validator;
+diff --git a/src/ui/screens/menu_screen.cpp b/src/ui/screens/menu_screen.cpp
+index 30ee6b2..c34025a 100644
+--- a/src/ui/screens/menu_screen.cpp
++++ b/src/ui/screens/menu_screen.cpp
+@@ -4,6 +4,7 @@
+ #include "../../config/constants.h"
+ #include "../../logging/grind_logging.h"
+ #include "../../system/statistics_manager.h"
++#include "../../system/firmware_validator.h"
+ #include "../../hardware/hardware_manager.h"
+ #include "grinding_screen.h"
+ #include "../event_bridge_lvgl.h"
+@@ -241,6 +242,7 @@ void MenuScreen::create_info_page(lv_obj_t* parent) {
+ 
+     create_static_data_label(parent, "Firmware:", "v" BUILD_FIRMWARE_VERSION);
+     create_static_data_label(parent, "Build:", build_info);    
++    create_data_label(parent, "FW state:", &fw_state_label);
+     
+     create_separator(parent);
+     
+@@ -653,6 +655,10 @@ void MenuScreen::update_info(const WeightSensor* weight_sensor, unsigned long up
+     lv_label_set_text(uptime_label, uptime_text);
+ 
+     set_label_text_int(memory_label, free_heap / 1024, "kB");
++
++    if (fw_state_label) {
++        lv_label_set_text(fw_state_label, firmware_validator.get_state_text());
++    }
+ }
+ 
+ void MenuScreen::update_diagnostics(WeightSensor* weight_sensor) {
+diff --git a/src/ui/screens/menu_screen.h b/src/ui/screens/menu_screen.h
+index f366fb7..c824a21 100644
+--- a/src/ui/screens/menu_screen.h
++++ b/src/ui/screens/menu_screen.h
+@@ -25,6 +25,7 @@ private:
+     lv_obj_t* info_label;
+     lv_obj_t* uptime_label;
+     lv_obj_t* memory_label;
++    lv_obj_t* fw_state_label = nullptr;
+     lv_obj_t* instant_label;
+     lv_obj_t* samples_label;
+     lv_obj_t* raw_label;
