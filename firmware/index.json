@@ -1,0 +1,16 @@
+[
+  {
+    "tag": "v1.4.0-bbw.1",
+    "version": "1.4.0-bbw.1",
+    "display": "1.4.0-bbw.1 – Update 1 (Rollback-Schutz)",
+    "prerelease": false,
+    "ota": "firmware/v1.4.0-bbw.1/smart-grind-by-weight-1.4.0-bbw.1-web-ota.bin"
+  },
+  {
+    "tag": "v1.4.0",
+    "version": "1.4.0",
+    "display": "1.4.0 – Original (Rückweg)",
+    "prerelease": false,
+    "ota": "firmware/v1.4.0/smart-grind-by-weight-v1.4.0-web-ota.bin"
+  }
+]

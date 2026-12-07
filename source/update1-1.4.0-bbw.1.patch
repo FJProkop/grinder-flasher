@@ -1,0 +1,183 @@
+diff --git a/src/config/build_info.h b/src/config/build_info.h
+index a1e3f4f..659e93b 100644
+--- a/src/config/build_info.h
++++ b/src/config/build_info.h
+@@ -4,7 +4,7 @@
+ #include "../../include/git_info.h"
+ 
+ // Build information - BUILD_FIRMWARE_VERSION is automatically updated by release scripts
+-#define BUILD_FIRMWARE_VERSION "1.4.0"                                          // Firmware version string (updated by release automation)
++#define BUILD_FIRMWARE_VERSION "1.4.0-bbw.1"                                        // Firmware version string (updated by release automation)
+ // BUILD_NUMBER is now defined in git_info.h as an auto-incrementing integer
+ #define BUILD_DATE __DATE__                                                // Compiler-provided build date
+ #define BUILD_TIME __TIME__                                                // Compiler-provided build time
+diff --git a/src/config/system.h b/src/config/system.h
+index be5271e..1a400ec 100644
+--- a/src/config/system.h
++++ b/src/config/system.h
+@@ -96,6 +96,15 @@
+ #define SYS_ENABLE_REALTIME_HEARTBEAT 1                                            // Enable Core 0/Core 1 heartbeat logging (0=disabled, 1=enabled)
+ #define SYS_REALTIME_HEARTBEAT_INTERVAL_MS 10000                                   // Heartbeat interval in milliseconds
+ 
++//------------------------------------------------------------------------------
++// FIRMWARE VALIDATION (OTA ROLLBACK PROTECTION)
++//------------------------------------------------------------------------------
++// After an OTA update the bootloader boots the new firmware in "pending verify"
++// state. If it resets before confirming itself, the bootloader returns to the
++// previous firmware. Confirmation happens once the system has run healthy for
++// this long, or immediately when a new BLE update starts (proves OTA works).
++#define SYS_FIRMWARE_VALIDATION_DELAY_MS (60 * 1000)                           // Healthy uptime required before confirming a new firmware
++
+ //------------------------------------------------------------------------------
+ // PRINTF FORMAT STRINGS
+ //------------------------------------------------------------------------------
+diff --git a/src/main.cpp b/src/main.cpp
+index e802e21..0e0d122 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,7 @@
+ #include "tasks/weight_sampling_task.h"
+ #include "tasks/grind_control_task.h"
+ #include "tasks/file_io_task.h"
++#include "system/firmware_validator.h"
+ 
+ HardwareManager hardware_manager;
+ StateMachine state_machine;
+@@ -58,6 +59,9 @@ void setup() {
+     
+     // Early startup heartbeat - helps capture initialization sequence
+     LOG_BLE("[STARTUP] Initializing ESP32-S3 Coffee Scale - Build %d - Core1 active\n", BUILD_NUMBER);
++
++    // OTA rollback protection: a new firmware stays unconfirmed until it has proven itself
++    firmware_validator.init();
+     
+     // Initialize LittleFS once - format if necessary
+     if (!LittleFS.begin(true)) {
+@@ -176,6 +180,9 @@ void loop() {
+     // Check OTA state and suspend hardware tasks if needed
+     static bool hardware_suspended = false;
+     bool ota_active = bluetooth_manager.is_updating();
++
++    // Confirm a freshly installed firmware once it is healthy (or receives the next update)
++    firmware_validator.update(task_manager.are_tasks_healthy(), ota_active);
+     
+     if (ota_active && !hardware_suspended) {
+         task_manager.suspend_hardware_tasks();
+diff --git a/src/system/firmware_validator.cpp b/src/system/firmware_validator.cpp
+new file mode 100644
+index 0000000..8e526fa
+--- /dev/null
++++ b/src/system/firmware_validator.cpp
+@@ -0,0 +1,60 @@
++#include "firmware_validator.h"
++
++#include <Arduino.h>
++#include <esp_ota_ops.h>
++
++#include "../config/constants.h"
++
++FirmwareValidator firmware_validator;
++
++/*
++ * Overrides the weak hook in the Arduino core (esp32-hal-misc.c, C linkage).
++ * Returning true stops initArduino() from confirming the running firmware, so
++ * the bootloader's rollback protection stays armed until confirm() runs.
++ */
++extern "C" bool verifyRollbackLater() {
++    return true;
++}
++
++void FirmwareValidator::init() {
++    const esp_partition_t* running = esp_ota_get_running_partition();
++    esp_ota_img_states_t state;
++    if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK) {
++        // Factory partition or no OTA data: nothing to confirm.
++        pending = false;
++        LOG_BLE("[FW] Running from %s - no OTA validation needed\n", running ? running->label : "?");
++        return;
++    }
++
++    pending = (state == ESP_OTA_IMG_PENDING_VERIFY);
++    if (pending) {
++        LOG_BLE("[FW] New firmware on %s is pending verification (rollback armed, confirm after %lus)\n",
++                running->label, (unsigned long)(SYS_FIRMWARE_VALIDATION_DELAY_MS / 1000));
++    } else {
++        LOG_BLE("[FW] Firmware on %s already confirmed (state %d)\n", running->label, (int)state);
++    }
++}
++
++void FirmwareValidator::update(bool tasks_healthy, bool ota_starting) {
++    if (!pending) {
++        return;
++    }
++    if (ota_starting) {
++        confirm("BLE update started");
++        return;
++    }
++    if (tasks_healthy && millis() >= SYS_FIRMWARE_VALIDATION_DELAY_MS) {
++        confirm("healthy uptime reached");
++    }
++}
++
++void FirmwareValidator::confirm(const char* reason) {
++    const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
++    if (err == ESP_OK) {
++        LOG_BLE("[FW] Firmware confirmed (%s) - rollback disarmed\n", reason);
++    } else {
++        LOG_BLE("[FW] ERROR: confirming firmware failed: %s\n", esp_err_to_name(err));
++    }
++    // Do not retry on error: retrying every loop would only spam the log.
++    pending = false;
++}
+diff --git a/src/system/firmware_validator.h b/src/system/firmware_validator.h
+new file mode 100644
+index 0000000..137ee7b
+--- /dev/null
++++ b/src/system/firmware_validator.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <cstdint>
++
++/**
++ * FirmwareValidator - confirms a freshly installed OTA firmware.
++ *
++ * The bootloader supports app rollback, but the Arduino core confirms every
++ * new firmware immediately at startup (weak verifyRollbackLater() == false).
++ * This module overrides that hook so a new firmware stays in "pending verify"
++ * state until it has proven itself:
++ *
++ *  - all FreeRTOS tasks are running and the system stayed up for
++ *    SYS_FIRMWARE_VALIDATION_DELAY_MS without a reset, or
++ *  - a new BLE update starts (ESP-IDF refuses esp_ota_begin() while the
++ *    running firmware is unconfirmed, and a received update proves that the
++ *    update path works).
++ *
++ * Any reset before confirmation (crash, watchdog, power loss) makes the
++ * bootloader start the previous firmware again. This keeps the grinder
++ * updatable over Bluetooth even without USB access.
++ *
++ * Firmware flashed over USB (or booted from the factory partition) is not
++ * pending and is left untouched.
++ */
++class FirmwareValidator {
++public:
++    /** Reads the OTA state of the running partition. Call once early in setup(). */
++    void init();
++
++    /**
++     * Confirms the firmware once the conditions are met. Cheap, call from loop().
++     * @param tasks_healthy  all application tasks are running
++     * @param ota_starting   a BLE firmware update is in progress
++     */
++    void update(bool tasks_healthy, bool ota_starting);
++
++    bool is_pending() const { return pending; }
++
++private:
++    void confirm(const char* reason);
++
++    bool pending = false;
++};
++
++extern FirmwareValidator firmware_validator;
