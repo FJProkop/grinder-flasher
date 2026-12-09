@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.1.3",
-    "version": "1.4.0-bbw.1.3",
-    "display": "1.4.0-bbw.1.3 – Testversion",
+    "tag": "v1.4.0-diag.2",
+    "version": "1.4.0-diag.2",
+    "display": "1.4.0-diag.2 – Diagnose",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.1.3/smart-grind-by-weight-1.4.0-bbw.1.3-web-ota.bin"
+    "ota": "firmware/v1.4.0-diag.2/smart-grind-by-weight-1.4.0-diag.2-web-ota.bin"
   },
   {
     "tag": "v1.4.0",

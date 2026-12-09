@@ -1,2 +1,2 @@
-6d6019afe59782981451fd3c4b9548f15d27718ab038c367b70c1d646b5835d1  firmware/v1.4.0-bbw.1.3/smart-grind-by-weight-1.4.0-bbw.1.3-web-ota.bin
+df92e09ce95241ea7c82e6d8c3cdcddc9e525d45c4f9da8f7c8e0ac8472be9a2  firmware/v1.4.0-diag.2/smart-grind-by-weight-1.4.0-diag.2-web-ota.bin
 f54104752d57f621d48d86ecb984f5553180b976d7438eac047d504373d9cf48  firmware/v1.4.0/smart-grind-by-weight-v1.4.0-web-ota.bin
