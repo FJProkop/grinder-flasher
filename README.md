@@ -7,6 +7,7 @@ damit Updates direkt vom Android-Handy (Chrome) eingespielt werden können.
 | Pfad | Inhalt |
 |---|---|
 | `index.html`, `flasher.js` | Web-Flasher aus [jaapp/smart-grind-by-weight](https://github.com/jaapp/smart-grind-by-weight) (`tools/web-flasher`), ergänzt um lokale OTA-Dateien |
+| `firmware/v1.4.0-bbw.1.3/` | Testversion: Rollback-Schutz, Firmware-Diagnose im BLE-Diagnosebericht |
 | `firmware/v1.4.0/` | Unveränderte Original-Release 1.4.0 (Rückweg) |
 | `source/*.patch` | Quelltext-Änderungen gegenüber Upstream-Commit `afdacc8` |
 | `SHA256SUMS.txt` | Prüfsummen der Firmware-Dateien |
