@@ -1,5 +1,12 @@
 [
   {
+    "tag": "v1.4.0-bbw.3-test.1",
+    "version": "1.4.0-bbw.3-test.1",
+    "display": "1.4.0-bbw.3-test.1 – Test: Tassen-Bildschirm",
+    "prerelease": false,
+    "ota": "firmware/v1.4.0-bbw.3-test.1/smart-grind-by-weight-1.4.0-bbw.3-test.1-web-ota.bin"
+  },
+  {
     "tag": "v1.4.0-bbw.2",
     "version": "1.4.0-bbw.2",
     "display": "1.4.0-bbw.2 – Brew by Weight (final)",
