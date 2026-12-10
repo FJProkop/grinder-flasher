@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbwtest.9",
-    "version": "1.4.0-bbwtest.9",
-    "display": "1.4.0-bbwtest.9 – Funktionstest Brew by Weight",
+    "tag": "v1.4.0-bbwtest.10",
+    "version": "1.4.0-bbwtest.10",
+    "display": "1.4.0-bbwtest.10 – Funktionstest Brew by Weight",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbwtest.9/smart-grind-by-weight-1.4.0-bbwtest.9-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbwtest.10/smart-grind-by-weight-1.4.0-bbwtest.10-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.1.7",
