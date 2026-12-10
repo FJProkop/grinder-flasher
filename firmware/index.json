@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.6",
-    "version": "1.4.0-bbw.3-test.6",
-    "display": "1.4.0-bbw.3-test.6 – Test: große Tasten + Waagen-Erinnerung",
+    "tag": "v1.4.0-bbw.3-test.7",
+    "version": "1.4.0-bbw.3-test.7",
+    "display": "1.4.0-bbw.3-test.7 – Test: Flat White / Cappuccino",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.6/smart-grind-by-weight-1.4.0-bbw.3-test.6-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.7/smart-grind-by-weight-1.4.0-bbw.3-test.7-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.2",
