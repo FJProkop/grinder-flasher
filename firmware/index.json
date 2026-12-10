@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.1",
-    "version": "1.4.0-bbw.3-test.1",
-    "display": "1.4.0-bbw.3-test.1 – Test: Tassen-Bildschirm",
+    "tag": "v1.4.0-bbw.3-test.2",
+    "version": "1.4.0-bbw.3-test.2",
+    "display": "1.4.0-bbw.3-test.2 – Test: Tassen-Bildschirm (mit Startprotokoll)",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.1/smart-grind-by-weight-1.4.0-bbw.3-test.1-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.2/smart-grind-by-weight-1.4.0-bbw.3-test.2-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.2",
