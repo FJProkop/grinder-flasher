@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.11",
-    "version": "1.4.0-bbw.3-test.11",
-    "display": "1.4.0-bbw.3-test.11 – Test: Bezugszeit wie an der MOVE",
+    "tag": "v1.4.0-bbw.3-test.12",
+    "version": "1.4.0-bbw.3-test.12",
+    "display": "1.4.0-bbw.3-test.12 – Test: Zeitpunkte je Bezug aufzeichnen",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.11/smart-grind-by-weight-1.4.0-bbw.3-test.11-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.12/smart-grind-by-weight-1.4.0-bbw.3-test.12-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.2",
