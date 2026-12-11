@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.10",
-    "version": "1.4.0-bbw.3-test.10",
-    "display": "1.4.0-bbw.3-test.10 – Test: Zusammenfassung + MOVE-offline-Hinweis",
+    "tag": "v1.4.0-bbw.3-test.11",
+    "version": "1.4.0-bbw.3-test.11",
+    "display": "1.4.0-bbw.3-test.11 – Test: Bezugszeit wie an der MOVE",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.10/smart-grind-by-weight-1.4.0-bbw.3-test.10-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.11/smart-grind-by-weight-1.4.0-bbw.3-test.11-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.2",
