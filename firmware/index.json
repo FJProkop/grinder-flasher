@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.12",
-    "version": "1.4.0-bbw.3-test.12",
-    "display": "1.4.0-bbw.3-test.12 – Test: Zeitpunkte je Bezug aufzeichnen",
+    "tag": "v1.4.0-bbw.3-test.13",
+    "version": "1.4.0-bbw.3-test.13",
+    "display": "1.4.0-bbw.3-test.13 – Test: 18 g + Play, Rezept über MOVE-Taste, ruhigere Nachkorrektur",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.12/smart-grind-by-weight-1.4.0-bbw.3-test.12-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.13/smart-grind-by-weight-1.4.0-bbw.3-test.13-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.2",
