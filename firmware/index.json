@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.14",
-    "version": "1.4.0-bbw.3-test.14",
-    "display": "1.4.0-bbw.3-test.14 – Test: Präinfusions-Pause im Brew-by-Weight-Menü einstellbar",
+    "tag": "v1.4.0-bbw.3-test.15",
+    "version": "1.4.0-bbw.3-test.15",
+    "display": "1.4.0-bbw.3-test.15 – Test: Bezugszeit ab erstem Tropfen, Anlaufzeit einstellbar",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.14/smart-grind-by-weight-1.4.0-bbw.3-test.14-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.15/smart-grind-by-weight-1.4.0-bbw.3-test.15-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.2",
