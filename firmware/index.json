@@ -1,10 +1,10 @@
 [
   {
-    "tag": "v1.4.0-bbw.3-test.18",
-    "version": "1.4.0-bbw.3-test.18",
-    "display": "1.4.0-bbw.3-test.18 – Test: MOVE stoppen und Tasten erkennen (Wassertest)",
+    "tag": "v1.4.0-bbw.3-test.19",
+    "version": "1.4.0-bbw.3-test.19",
+    "display": "1.4.0-bbw.3-test.19 – Test: MOVE stoppen und Tasten erkennen (Wassertest)",
     "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.18/smart-grind-by-weight-1.4.0-bbw.3-test.18-web-ota.bin"
+    "ota": "firmware/v1.4.0-bbw.3-test.19/smart-grind-by-weight-1.4.0-bbw.3-test.19-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.3-test.16",
