@@ -1,17 +1,17 @@
 [
   {
+    "tag": "v1.4.0-bbw.3-test.25",
+    "version": "1.4.0-bbw.3-test.25",
+    "display": "1.4.0-bbw.3-test.25 – Test: genauere Bezugszeit",
+    "prerelease": false,
+    "ota": "firmware/v1.4.0-bbw.3-test.25/smart-grind-by-weight-1.4.0-bbw.3-test.25-web-ota.bin"
+  },
+  {
     "tag": "v1.4.0-bbw.3-test.24",
     "version": "1.4.0-bbw.3-test.24",
     "display": "1.4.0-bbw.3-test.24 – Test: Bezüge in der Diagnose",
     "prerelease": false,
     "ota": "firmware/v1.4.0-bbw.3-test.24/smart-grind-by-weight-1.4.0-bbw.3-test.24-web-ota.bin"
-  },
-  {
-    "tag": "v1.4.0-bbw.3-test.23",
-    "version": "1.4.0-bbw.3-test.23",
-    "display": "1.4.0-bbw.3-test.23 – Test: Live-Ansicht mit Ergebnis",
-    "prerelease": false,
-    "ota": "firmware/v1.4.0-bbw.3-test.23/smart-grind-by-weight-1.4.0-bbw.3-test.23-web-ota.bin"
   },
   {
     "tag": "v1.4.0-bbw.3-test.16",
