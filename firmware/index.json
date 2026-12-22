@@ -1,5 +1,12 @@
 [
   {
+    "tag": "v1.4.0-bbw.3-test.21",
+    "version": "1.4.0-bbw.3-test.21",
+    "display": "1.4.0-bbw.3-test.21 – Test: Direktmodus mit Live-Anzeige",
+    "prerelease": false,
+    "ota": "firmware/v1.4.0-bbw.3-test.21/smart-grind-by-weight-1.4.0-bbw.3-test.21-web-ota.bin"
+  },
+  {
     "tag": "v1.4.0-bbw.3-test.20",
     "version": "1.4.0-bbw.3-test.20",
     "display": "1.4.0-bbw.3-test.20 – Test: MOVE stoppen und Tasten erkennen (Wassertest)",
