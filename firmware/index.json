@@ -1,8 +1,15 @@
 [
   {
+    "tag": "v1.4.0-bbw.3-test.17",
+    "version": "1.4.0-bbw.3-test.17",
+    "display": "1.4.0-bbw.3-test.17 – Test: MOVE per Bluetooth stoppen (Wassertest)",
+    "prerelease": false,
+    "ota": "firmware/v1.4.0-bbw.3-test.17/smart-grind-by-weight-1.4.0-bbw.3-test.17-web-ota.bin"
+  },
+  {
     "tag": "v1.4.0-bbw.3-test.16",
     "version": "1.4.0-bbw.3-test.16",
-    "display": "1.4.0-bbw.3-test.16 – Test: Bezugszeit nach dem Shot mit −/+ korrigieren, Mühle lernt mit",
+    "display": "1.4.0-bbw.3-test.16 – Rückweg (ohne Stopp-Test)",
     "prerelease": false,
     "ota": "firmware/v1.4.0-bbw.3-test.16/smart-grind-by-weight-1.4.0-bbw.3-test.16-web-ota.bin"
   },
